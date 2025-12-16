@@ -386,38 +386,78 @@ bmap(struct inode *ip, uint bn)
   struct buf *bp;
 
   if(bn < NDIRECT){
+    // 直接块：如果对应的直接块号尚未分配，则分配一个新块
     if((addr = ip->addrs[bn]) == 0){
-      addr = balloc(ip->dev);
+      addr = balloc(ip->dev);   // 分配磁盘块
       if(addr == 0)
         return 0;
-      ip->addrs[bn] = addr;
+      ip->addrs[bn] = addr;     // 更新 inode 的直接块指针
     }
     return addr;
   }
   bn -= NDIRECT;
 
   if(bn < NINDIRECT){
-    // Load indirect block, allocating if necessary.
+    // 单级间接块：先确保间接块本身已分配
     if((addr = ip->addrs[NDIRECT]) == 0){
-      addr = balloc(ip->dev);
+      addr = balloc(ip->dev);   // 分配间接块
       if(addr == 0)
         return 0;
       ip->addrs[NDIRECT] = addr;
     }
-    bp = bread(ip->dev, addr);
+    bp = bread(ip->dev, addr);  // 读取间接块到缓冲区
     a = (uint*)bp->data;
     if((addr = a[bn]) == 0){
-      addr = balloc(ip->dev);
+      addr = balloc(ip->dev);   // 为数据块分配新块
       if(addr){
         a[bn] = addr;
-        log_write(bp);
+        log_write(bp);          // 日志写入：记录间接块的修改
+      }
+    }
+    brelse(bp);                 // 释放缓冲区
+    return addr;
+  }
+
+  bn -= NINDIRECT;
+  if(bn < NDOUBLEINDIRECT) {
+    // 双重间接块：确保双重间接块本身已分配
+    if((addr = ip->addrs[NDIRECT+1]) == 0){
+      addr = balloc(ip->dev);   // 分配双重间接块
+      if(addr == 0)
+        return 0;
+      ip->addrs[NDIRECT+1] = addr;
+    }
+    bp = bread(ip->dev, addr);  // 读取双重间接块（其中存放指向间接块的指针）
+    a = (uint*)bp->data;
+    uint index1 = bn / NINDIRECT; // 外层索引（选择哪个间接块）
+    uint index2 = bn % NINDIRECT; // 内层索引（间接块内的条目）
+    // 加载或分配外层指向的间接块
+    if((addr = a[index1]) == 0){
+      addr = balloc(ip->dev);   // 为内层间接块分配新块
+      if(addr == 0){
+        brelse(bp);
+        return 0;
+      }
+      a[index1] = addr;
+      log_write(bp);            // 记录对双重间接块的修改
+    }
+    brelse(bp);
+
+    // 现在读取内层间接块并获取/分配最终的数据块
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    if((addr = a[index2]) == 0){
+      addr = balloc(ip->dev);   // 分配最终数据块
+      if(addr){
+        a[index2] = addr;
+        log_write(bp);          // 记录对内层间接块的修改
       }
     }
     brelse(bp);
     return addr;
   }
 
-  panic("bmap: out of range");
+  panic("bmap: out of range");   // 超出支持的文件大小范围
 }
 
 // Truncate inode (discard contents).
@@ -446,6 +486,29 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  // 释放二级间接块及其指向的所有一级间接块和数据块
+  if(ip->addrs[NDIRECT+1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT+1]); // 读取二级间接块索引表
+    a = (uint*)bp->data;
+    // 遍历二级间接块中的每一项（指向一级间接块）
+    for(j = 0; j < NINDIRECT; j++){
+      if(a[j]){ // 如果该项指向一个一级间接块
+        struct buf *bp2 = bread(ip->dev, a[j]); // 读取该一级间接块
+        uint *a2 = (uint*)bp2->data;
+        // 遍历一级间接块中的每一项（指向数据块）
+        for(int k = 0; k < NINDIRECT; k++){
+          if(a2[k]) // 如果该项指向一个数据块，则释放它
+            bfree(ip->dev, a2[k]);
+        }
+        brelse(bp2); // 释放一级间接块的缓冲区
+        bfree(ip->dev, a[j]); // 释放该一级间接块本身
+      }
+    }
+    brelse(bp); // 释放二级间接块的缓冲区
+    bfree(ip->dev, ip->addrs[NDIRECT+1]); // 释放二级间接块本身
+    ip->addrs[NDIRECT+1] = 0; // 清空 inode 中的二级间接块指针
   }
 
   ip->size = 0;
