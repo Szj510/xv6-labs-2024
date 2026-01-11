@@ -94,27 +94,149 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(char *buf, int len)
 {
-  //
-  // Your code here.
-  //
-  // buf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after send completes.
-  //
+  /*
+   * My version (commented out):
+   *
+   * int idx = regs[E1000_TDT];
+   * if (!(tx_ring[idx].status & E1000_TXD_STAT_DD)) {
+   *   return -1; // no free descriptor
+   * } else {
+   *   if (tx_bufs[idx] != 0)
+   *     kfree(tx_bufs[idx]);
+   * }
+   * tx_ring[idx].addr = (uint64) buf;
+   * tx_ring[idx].length = len;
+   * tx_ring[idx].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+   * tx_bufs[idx] = buf;
+   * regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+   * return 0;
+   */
 
-  
+  if(buf == 0)
+    return -1;
+  if(len < 0 || len > DATA_MAX)
+    return -1;
+
+  // Wait for a free descriptor instead of failing spuriously.
+  // This matches the rest of the lab code, which doesn't check transmit errors.
+  acquire(&e1000_lock);
+  struct tx_desc *desc;
+  int idx;
+  for(;;){
+    idx = regs[E1000_TDT];
+    desc = &tx_ring[idx];
+    if(desc->status & E1000_TXD_STAT_DD)
+      break;
+    // Let other CPUs/interrupts run; then retry.
+    release(&e1000_lock);
+    for(volatile int spin = 0; spin < 1000; spin++)
+      ;
+    acquire(&e1000_lock);
+  }
+
+  // Safe to free the previous buffer associated with this descriptor.
+  if(tx_bufs[idx] != 0){
+    kfree(tx_bufs[idx]);
+    tx_bufs[idx] = 0;
+  }
+
+  // Program the descriptor for this packet.
+  desc->addr = (uint64)buf;
+  desc->length = len;
+  desc->cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  desc->status = 0; // clear DD; hardware will set DD when done
+
+  // Remember buffer for later free once hardware sets DD.
+  tx_bufs[idx] = buf;
+
+  // Ensure descriptor writes are visible before updating TDT.
+  __sync_synchronize();
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver a buf for each packet (using net_rx()).
-  //
+  /*
+   * My version:
+   *
+   * acquire(&e1000_lock);
+   * int idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+   * if (!(rx_ring[idx].status & E1000_RXD_STAT_DD)) {
+   *   return;
+   * }
+   * while (rx_ring[idx].status & E1000_RXD_STAT_DD) {
+   *   int addr = rx_ring[idx].addr;
+   *   int length = rx_ring[idx].length;
+   *   release(&e1000_lock);
+   *   net_rx((char *)addr, length);
+   *   char *new_buf = kalloc();
+   *   rx_ring[idx].addr = (uint64)new_buf;
+   *   rx_ring[idx].length = 0;
+   *   rx_ring[idx].status = 0;
+   *   regs[E1000_RDT] = idx;
+   *   idx = (idx + 1) % RX_RING_SIZE;
+   *   acquire(&e1000_lock);
+   * }
+   * release(&e1000_lock);
+   */
+
+  acquire(&e1000_lock);
+
+  // Reclaim any transmit buffers whose descriptors have completed.
+  // We do this on RX interrupts so TX buffers don't leak even if ring slots
+  // are not reused later.
+  for(int i = 0; i < TX_RING_SIZE; i++){
+    if(tx_bufs[i] != 0 && (tx_ring[i].status & E1000_TXD_STAT_DD)){
+      kfree(tx_bufs[i]);
+      tx_bufs[i] = 0;
+    }
+  }
+
+  // Start from the descriptor just past the current tail.
+  uint32 idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+  while(rx_ring[idx].status & E1000_RXD_STAT_DD){
+    struct rx_desc *desc = &rx_ring[idx];
+
+    // Buffer that hardware DMA'ed into.
+    char *buf = rx_bufs[idx];
+    int len = desc->length;
+
+    // Allocate a replacement buffer before handing the old one up.
+    char *newbuf = kalloc();
+    if(newbuf == 0){
+      // Out of memory: drop packet but keep receiving by reusing the old buffer.
+      desc->status = 0;
+      desc->length = 0;
+      regs[E1000_RDT] = idx;
+      release(&e1000_lock);
+      return;
+    }
+
+    rx_bufs[idx] = newbuf;
+    desc->addr = (uint64)newbuf;
+    desc->status = 0;
+    desc->length = 0;
+
+    // Hand descriptor back to hardware.
+    regs[E1000_RDT] = idx;
+
+    // Move to next descriptor before calling into the network stack.
+    idx = (idx + 1) % RX_RING_SIZE;
+
+    release(&e1000_lock);
+
+    // Deliver the received packet. net_rx() will kfree(buf) eventually.
+    net_rx(buf, len);
+
+    acquire(&e1000_lock);
+  }
+
+  release(&e1000_lock);
 
 }
 

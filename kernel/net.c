@@ -19,10 +19,60 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+//
+// Data structure M: a bounded mapping from UDP destination ports to
+// per-port receive queues.
+//
+// Why we need it:
+// - Many processes may call recv(); the kernel must decide which process
+//   gets which incoming UDP packet.
+// - UDP's destination port is the demultiplexing key.
+//
+// Bound the number of simultaneously bound ports (avoid unbounded memory use).
+#define UDP_MAX_BINDINGS 16
+// Bound the number of queued packets per bound port (avoid memory exhaustion).
+#define UDP_RXQ_LEN 16
+
+// One queued incoming packet.
+// Ownership: once enqueued, the queue owns pkt (must eventually kfree()).
+struct udp_pkt {
+  char *pkt; // points to a full ethernet frame (kalloc()'d page)
+  int len;   // length in bytes of valid data in pkt
+};
+
+// One binding: (UDP port -> owner process + bounded receive queue).
+struct udp_binding {
+  int used;            // 0 = free slot; 1 = active binding
+  uint16 dport;        // destination UDP port (host byte order)
+  struct proc *owner;  // process that called bind(dport)
+
+  // Ring buffer queue of received packets.
+  // head: index of next packet to dequeue.
+  // tail: index of next slot to enqueue into.
+  // count: number of valid packets currently queued.
+  uint32 head;
+  uint32 tail;
+  uint32 count;
+  struct udp_pkt q[UDP_RXQ_LEN];
+};
+
+static struct udp_binding udp_bindings[UDP_MAX_BINDINGS];
+
+static struct udp_binding*
+udp_lookup(uint16 dport)
+{
+  for(int i = 0; i < UDP_MAX_BINDINGS; i++){
+    if(udp_bindings[i].used && udp_bindings[i].dport == dport)
+      return &udp_bindings[i];
+  }
+  return 0;
+}
+
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+  memset(udp_bindings, 0, sizeof(udp_bindings));
 }
 
 
@@ -34,11 +84,51 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
+  struct proc *p = myproc();
+  int port;
+  argint(0, &port);
 
-  return -1;
+  // Port must fit in 16 bits.
+  if(port < 0 || port > 0xffff)
+    return -1;
+  uint16 dport = (uint16)port;
+
+  acquire(&netlock);
+
+  // If already bound, allow idempotent bind by the same process,
+  // but reject if another process owns the port.
+  struct udp_binding *existing = udp_lookup(dport);
+  if(existing){
+    if(existing->owner == p){
+      release(&netlock);
+      return 0;
+    }
+    release(&netlock);
+    return -1;
+  }
+
+  // Find a free slot in the bounded binding table.
+  struct udp_binding *slot = 0;
+  for(int i = 0; i < UDP_MAX_BINDINGS; i++){
+    if(udp_bindings[i].used == 0){
+      slot = &udp_bindings[i];
+      break;
+    }
+  }
+  if(slot == 0){
+    release(&netlock);
+    return -1;
+  }
+
+  // Insert mapping: port -> empty queue.
+  memset(slot, 0, sizeof(*slot));
+  slot->used = 1;
+  slot->dport = dport;
+  slot->owner = p;
+  // head/tail/count already zero, meaning the queue is empty.
+
+  release(&netlock);
+  return 0;
 }
 
 //
@@ -74,10 +164,101 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  struct proc *p = myproc();
+  int dport;
+  uint64 srcva;
+  uint64 sportva;
+  uint64 bufva;
+  int maxlen;
+
+  argint(0, &dport);
+  argaddr(1, &srcva);
+  argaddr(2, &sportva);
+  argaddr(3, &bufva);
+  argint(4, &maxlen);
+
+  if(dport < 0 || dport > 0xffff)
+    return -1;
+  if(maxlen < 0)
+    return -1;
+
+  acquire(&netlock);
+  struct udp_binding *b = udp_lookup((uint16)dport);
+  if(b == 0 || b->owner != p){
+    release(&netlock);
+    return -1;
+  }
+
+  // Wait for a packet to arrive.
+  while(b->count == 0){
+    sleep(b, &netlock);
+    // after wakeup(), netlock is held again.
+    if(b->used == 0 || b->owner != p){
+      release(&netlock);
+      return -1;
+    }
+  }
+
+  // Dequeue one packet.
+  struct udp_pkt up = b->q[b->head];
+  b->q[b->head].pkt = 0;
+  b->q[b->head].len = 0;
+  b->head = (b->head + 1) % UDP_RXQ_LEN;
+  b->count--;
+  release(&netlock);
+
+  // Parse enough headers to find src IP, src port, and payload.
+  if(up.pkt == 0 || up.len < (int)(sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp))){
+    if(up.pkt)
+      kfree(up.pkt);
+    return -1;
+  }
+
+  struct eth *eth = (struct eth *)up.pkt;
+  struct ip *ip = (struct ip *)(eth + 1);
+  int ip_v = ip->ip_vhl >> 4;
+  int ip_hlen = (ip->ip_vhl & 0x0f) * 4;
+  if(ip_v != 4 || ip_hlen < (int)sizeof(struct ip)){
+    kfree(up.pkt);
+    return -1;
+  }
+  if(up.len < (int)(sizeof(struct eth) + ip_hlen + sizeof(struct udp))){
+    kfree(up.pkt);
+    return -1;
+  }
+
+  struct udp *udp = (struct udp *)((char *)ip + ip_hlen);
+  int ulen = ntohs(udp->ulen);
+  if(ulen < (int)sizeof(struct udp)){
+    kfree(up.pkt);
+    return -1;
+  }
+  int payload_len = ulen - (int)sizeof(struct udp);
+  char *payload = (char *)(udp + 1);
+
+  // Clamp to what we actually have in the received buffer.
+  int cap = up.len - (int)(payload - up.pkt);
+  if(payload_len > cap)
+    payload_len = cap;
+  if(payload_len < 0)
+    payload_len = 0;
+
+  int ncopy = payload_len;
+  if(ncopy > maxlen)
+    ncopy = maxlen;
+
+  int src = ntohl(ip->ip_src);
+  uint16 sport = ntohs(udp->sport);
+
+  if(copyout(p->pagetable, srcva, (char *)&src, sizeof(src)) < 0 ||
+     copyout(p->pagetable, sportva, (char *)&sport, sizeof(sport)) < 0 ||
+     copyout(p->pagetable, bufva, payload, ncopy) < 0){
+    kfree(up.pkt);
+    return -1;
+  }
+
+  kfree(up.pkt);
+  return ncopy;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -188,10 +369,120 @@ ip_rx(char *buf, int len)
     printf("ip_rx: received an IP packet\n");
   seen_ip = 1;
 
-  //
-  // Your code here.
-  //
-  
+  /*
+   * My version:
+   *
+   * if(len < (int)(sizeof(struct eth) + sizeof(struct ip))){
+   *   kfree(buf);
+   *   return;
+   * }
+   * struct eth *eth = (struct eth *)buf;
+   * struct ip *ip = (struct ip *)(eth + 1);
+   * if(ip->ip_p != IPPROTO_UDP){
+   *   kfree(buf);
+   *   return;
+   * }
+   *
+   * // Read UDP destination port.
+   * struct udp *udp = (struct udp *)(ip + 1);
+   * uint16 dport = ntohs(udp->dport);
+   *
+   * // Map port -> queue; drop if unbound or queue full.
+   * acquire(&netlock);
+   * struct udp_binding *b = udp_lookup(dport);
+   * if(b == 0 || b->count >= UDP_RXQ_LEN){
+   *   release(&netlock);
+   *   kfree(buf);
+   *   return;
+   * }
+   *
+   * // Enqueue the packet and wake any sleeping receiver.
+   * b->q[b->tail].pkt = buf;
+   * b->q[b->tail].len = len;
+   * b->tail = (b->tail + 1) % UDP_RXQ_LEN;
+   * b->count++;
+   * wakeup(b);
+   * release(&netlock);
+   */
+
+  // Parse headers and decide whether this is a UDP packet that some
+  // user process has bound to.
+  if(len < (int)(sizeof(struct eth) + sizeof(struct ip))){
+    kfree(buf);
+    return;
+  }
+
+  struct eth *eth = (struct eth *)buf;
+  struct ip *ip = (struct ip *)(eth + 1);
+
+  // ip_vhl: high 4 bits = version, low 4 bits = header length in 32-bit words.
+  int ip_v = ip->ip_vhl >> 4;
+  int ip_hlen = (ip->ip_vhl & 0x0f) * 4;
+  if(ip_v != 4 || ip_hlen < (int)sizeof(struct ip)){
+    kfree(buf);
+    return;
+  }
+  if(len < (int)(sizeof(struct eth) + ip_hlen)){
+    kfree(buf);
+    return;
+  }
+
+  // Only accept packets addressed to us.
+  if(ntohl(ip->ip_dst) != local_ip){
+    kfree(buf);
+    return;
+  }
+
+  // Total IP length includes IP header.
+  int ip_total = ntohs(ip->ip_len);
+  if(ip_total < ip_hlen || ip_total > (len - (int)sizeof(struct eth))){
+    kfree(buf);
+    return;
+  }
+
+  // Only handle UDP for this lab.
+  if(ip->ip_p != IPPROTO_UDP){
+    kfree(buf);
+    return;
+  }
+  if(ip_total < ip_hlen + (int)sizeof(struct udp)){
+    kfree(buf);
+    return;
+  }
+
+  struct udp *udp = (struct udp *)((char *)ip + ip_hlen);
+  int ulen = ntohs(udp->ulen);
+  if(ulen < (int)sizeof(struct udp) || ulen > (ip_total - ip_hlen)){
+    kfree(buf);
+    return;
+  }
+
+  uint16 dport = ntohs(udp->dport);
+
+  acquire(&netlock);
+  struct udp_binding *b = udp_lookup(dport);
+  if(b == 0){
+    // No process bound to this port: drop.
+    release(&netlock);
+    kfree(buf);
+    return;
+  }
+  if(b->count >= UDP_RXQ_LEN){
+    // Queue full: drop to avoid unbounded memory use.
+    release(&netlock);
+    kfree(buf);
+    return;
+  }
+
+  // Enqueue the full packet buffer; sys_recv() will dequeue and kfree().
+  b->q[b->tail].pkt = buf;
+  b->q[b->tail].len = len;
+  b->tail = (b->tail + 1) % UDP_RXQ_LEN;
+  b->count++;
+
+  // Wake up any receivers sleeping on this binding's queue.
+  wakeup(b);
+  release(&netlock);
 }
 
 //
